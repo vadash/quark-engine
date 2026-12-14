@@ -1,43 +1,10 @@
-# Build the DX11-AVX x64 engine on a Windows runner.
-#
-# Interactive SSH debugging (manual dispatch only):
-#   1. Create an ephemeral key pair locally:
-#        ssh-keygen -t ed25519 -N "" -f quark-upterm-key
-#   2. Start the workflow with the public key:
-#        gh workflow run build.yml -f interactive=true \
-#          -f "ssh_public_key=$(cat quark-upterm-key.pub)"
-#   3. Wait for the "Publish interactive session info" step, then download
-#      the artifact and read sshCommand from session.json:
-#        gh run download <run-id> -n upterm-session
-#   4. Connect with the matching private key. Save the two @cert-authority
-#      lines from the custom-key session step below as quark-upterm-known_hosts:
-#        ssh -i quark-upterm-key \
-#          -o UserKnownHostsFile=quark-upterm-known_hosts \
-#          <session-user>@uptermd.upterm.dev
-#      Run commands without a PTY with:
-#        ssh -i quark-upterm-key \
-#          -o UserKnownHostsFile=quark-upterm-known_hosts \
-#          <session-user>@uptermd.upterm.dev "command"
-#      The checkout is at D:\a\quark-engine\quark-engine. The session allows
-#      command execution, file transfer, and loopback forwarding for the key
-#      in ssh_public_key only.
-#   5. Build manually if needed, then create .upterm-continue in the checkout
-#      root. The "Wait for interactive session to finish" step exits, and the
-#      workflow runs a clean rebuild and uploads the exe/pdb artifact.
-#   Without ssh_public_key, the workflow uses owenthereal/action-upterm and
-#   authorizes the triggering GitHub actor's registered SSH keys instead.
-#   Never commit the private key.
 name: Build
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       interactive:
-        description: "Open an SSH session before the clean build (upterm)"
+        description: "Build over SSH and upload the successful build when the shell exits"
         type: boolean
         default: false
       ssh_public_key:
@@ -48,22 +15,18 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    # MsvcToolset.props uses PlatformToolset v145 / VS 2026.
     runs-on: windows-2025-vs2026
     timeout-minutes: 180
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Locate Visual Studio 2026 and MSVC toolset
-        id: vs
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -79,25 +42,19 @@ jobs:
             throw "MSBuild not found at $msbuild"
           }
 
-          $toolset = Get-ChildItem (Join-Path $vsPath "VC\Tools\MSVC") -Directory |
-            Where-Object { $_.Name -match '^14\.' } |
-            Sort-Object { [version]$_.Name } -Descending |
-            Select-Object -First 1
-          if (-not $toolset) {
-            throw "No MSVC 14.x toolset found under $vsPath"
+          $toolset = ([xml](Get-Content -Raw src/MsvcToolset.props)).Project.PropertyGroup.VCToolsVersion
+          if (-not (Test-Path "$vsPath\VC\Tools\MSVC\$toolset")) {
+            throw "MSVC $toolset from MsvcToolset.props was not found under $vsPath"
           }
-
-          "vs=$vsPath" >> $env:GITHUB_OUTPUT
-          "msbuild=$msbuild" >> $env:GITHUB_OUTPUT
-          "vctools=$($toolset.Name)" >> $env:GITHUB_OUTPUT
+          "VS_INSTALL_DIR=$vsPath" >> $env:GITHUB_ENV
           "MSBUILD_EXE=$msbuild" >> $env:GITHUB_ENV
-          "VCTOOLS_VERSION=$($toolset.Name)" >> $env:GITHUB_ENV
+          "VCTOOLS_VERSION=$toolset" >> $env:GITHUB_ENV
           Write-Host "Visual Studio: $vsPath"
           Write-Host "MSBuild: $msbuild"
-          Write-Host "MSVC toolset: $($toolset.Name)"
+          Write-Host "MSVC toolset: $toolset"
 
       - name: Start interactive SSH session (custom key)
-        if: github.event_name == 'workflow_dispatch' && inputs.interactive && inputs.ssh_public_key != ''
+        if: inputs.interactive && inputs.ssh_public_key != ''
         shell: bash
         env:
           SSH_PUBLIC_KEY: ${{ inputs.ssh_public_key }}
@@ -105,57 +62,56 @@ jobs:
           set -euo pipefail
           work="$(cygpath -u "$RUNNER_TEMP")/upterm"
           mkdir -p "$work"
-          curl -fsSL https://github.com/owenthereal/upterm/releases/latest/download/upterm_windows_amd64.tar.gz -o "$work/upterm.tar.gz"
+          curl -fsSL https://github.com/owenthereal/upterm/releases/download/v0.41.1/upterm_windows_amd64.tar.gz -o "$work/upterm.tar.gz"
+          echo "7d50afedb81aa91cedadf774ec2a9cad949d1081f3a8383c2bb47be4ab11afc6  $work/upterm.tar.gz" | sha256sum -c -
           tar -xzf "$work/upterm.tar.gz" -C "$work"
           printf '%s\n' "$SSH_PUBLIC_KEY" > "$work/authorized_keys"
-          cat > "$work/known_hosts" <<'EOF'
-          @cert-authority uptermd.upterm.dev ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICiecex8Dq718eSe1CCLgLvDmI7AagvCtax7brPFWkh4
-          @cert-authority [uptermd.upterm.dev]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICiecex8Dq718eSe1CCLgLvDmI7AagvCtax7brPFWkh4
-          EOF
-          rm -f "$PWD/.upterm-continue"
           export CHERE_INVOKING=1 MSYS2_PATH_TYPE=inherit
           "$work/upterm.exe" host --detach --accept --output json --name quark-interactive \
             --full-access --authorized-keys "$work/authorized_keys" \
-            --server ssh://uptermd.upterm.dev:22 --known-hosts "$work/known_hosts" \
+            --server ssh://uptermd.upterm.dev:22 --known-hosts "$PWD/.github/upterm_known_hosts" \
             --join-timeout 15m -- bash -l > "$work/session.json"
           cat "$work/session.json"
 
       - name: Publish interactive session info
-        if: github.event_name == 'workflow_dispatch' && inputs.interactive && inputs.ssh_public_key != ''
+        if: inputs.interactive && inputs.ssh_public_key != ''
         uses: actions/upload-artifact@v7
         with:
           name: upterm-session
           path: ${{ runner.temp }}/upterm/session.json
+          if-no-files-found: error
           retention-days: 1
 
       - name: Wait for interactive session to finish
-        if: github.event_name == 'workflow_dispatch' && inputs.interactive && inputs.ssh_public_key != ''
+        if: inputs.interactive && inputs.ssh_public_key != ''
         shell: bash
-        timeout-minutes: 60
+        timeout-minutes: 120
         run: |
-          set -euo pipefail
-          work="$(cygpath -u "$RUNNER_TEMP")/upterm"
-          marker="$PWD/.upterm-continue"
-          trap '"$work/upterm.exe" session stop quark-interactive >/dev/null 2>&1 || true' EXIT
-          echo "Waiting for guest to create $marker"
-          while [[ ! -f "$marker" ]]; do sleep 2; done
-          rm -f "$marker"
+          "$(cygpath -u "$RUNNER_TEMP")/upterm/upterm.exe" session wait quark-interactive
 
       - name: Interactive SSH session (actor key)
-        if: github.event_name == 'workflow_dispatch' && inputs.interactive && inputs.ssh_public_key == ''
+        if: inputs.interactive && inputs.ssh_public_key == ''
         uses: owenthereal/action-upterm@v2
-        timeout-minutes: 60
+        timeout-minutes: 120
         with:
+          upterm-version: v0.41.1
           limit-access-to-actor: true
           full-access: true
           wait-timeout-minutes: 15
 
       - name: Build DX11-AVX x64
+        if: ${{ !inputs.interactive }}
         shell: cmd
+        run: call .github\build.cmd
+
+      - name: Require a successful build and both outputs
+        shell: pwsh
         run: |
-          call "${{ steps.vs.outputs.vs }}\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
-          "${{ steps.vs.outputs.msbuild }}" "src\QUARK ENGINE.sln" /t:Rebuild /p:Configuration=DX11-AVX /p:Platform=x64 /p:PlatformToolset=v145 /m:4 /p:CL_MPCount=4 /nologo /v:minimal
-          exit /b %ERRORLEVEL%
+          $status = Join-Path $env:RUNNER_TEMP 'quark-build.status'
+          if (!(Test-Path $status) -or 'success' -ne (Get-Content $status)) {
+            throw 'No successful build. Run .github\build.cmd on the runner before exiting.'
+          }
+          Get-Item _build/_game/bin_dbg/AnomalyDX11AVX.exe, _build/_game/bin_dbg/AnomalyDX11AVX.pdb -ErrorAction Stop
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
