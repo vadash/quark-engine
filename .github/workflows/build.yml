@@ -1,0 +1,89 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      interactive:
+        description: "Open an SSH session before the clean build (upterm, actor-only access)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # MsvcToolset.props uses PlatformToolset v145 / VS 2026.
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Locate Visual Studio 2026 and MSVC toolset
+        id: vs
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -version "[18.0,19.0)" -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          if (-not $vsPath) {
+            throw "Visual Studio 2026 with the C++ x64 toolset was not found"
+          }
+
+          $msbuild = Join-Path $vsPath "MSBuild\Current\Bin\MSBuild.exe"
+          if (-not (Test-Path $msbuild)) {
+            throw "MSBuild not found at $msbuild"
+          }
+
+          $toolset = Get-ChildItem (Join-Path $vsPath "VC\Tools\MSVC") -Directory |
+            Where-Object { $_.Name -match '^14\.' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1
+          if (-not $toolset) {
+            throw "No MSVC 14.x toolset found under $vsPath"
+          }
+
+          "msbuild=$msbuild" >> $env:GITHUB_OUTPUT
+          "vctools=$($toolset.Name)" >> $env:GITHUB_OUTPUT
+          "MSBUILD_EXE=$msbuild" >> $env:GITHUB_ENV
+          "VCTOOLS_VERSION=$($toolset.Name)" >> $env:GITHUB_ENV
+          Write-Host "Visual Studio: $vsPath"
+          Write-Host "MSBuild: $msbuild"
+          Write-Host "MSVC toolset: $($toolset.Name)"
+
+      - name: Interactive SSH session
+        if: github.event_name == 'workflow_dispatch' && inputs.interactive
+        uses: owenthereal/action-upterm@v2
+        timeout-minutes: 60
+        with:
+          limit-access-to-actor: true
+          full-access: true
+          wait-timeout-minutes: 15
+
+      - name: Build DX11-AVX x64
+        shell: cmd
+        run: |
+          call "${{ steps.vs.outputs.vs }}\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          "${{ steps.vs.outputs.msbuild }}" "src\QUARK ENGINE.sln" /t:Rebuild /p:Configuration=DX11-AVX /p:Platform=x64 /p:VCToolsVersion=${{ steps.vs.outputs.vctools }} /m:4 /p:CL_MPCount=4 /nologo /v:minimal
+          exit /b %ERRORLEVEL%
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: quark-engine-dx11-avx-x64
+          path: |
+            _build/_game/bin_dbg/AnomalyDX11AVX.exe
+            _build/_game/bin_dbg/AnomalyDX11AVX.pdb
+          if-no-files-found: error
+          retention-days: 14
