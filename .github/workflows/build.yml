@@ -8,9 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       interactive:
-        description: "Open an SSH session before the clean build (upterm, actor-only access)"
+        description: "Open an SSH session before the clean build (upterm)"
         type: boolean
         default: false
+      ssh_public_key:
+        description: "Optional SSH public key for the interactive session (default: actor GitHub SSH keys)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -63,8 +67,53 @@ jobs:
           Write-Host "MSBuild: $msbuild"
           Write-Host "MSVC toolset: $($toolset.Name)"
 
-      - name: Interactive SSH session
-        if: github.event_name == 'workflow_dispatch' && inputs.interactive
+      - name: Start interactive SSH session (custom key)
+        if: github.event_name == 'workflow_dispatch' && inputs.interactive && inputs.ssh_public_key != ''
+        shell: bash
+        env:
+          SSH_PUBLIC_KEY: ${{ inputs.ssh_public_key }}
+        run: |
+          set -euo pipefail
+          work="$(cygpath -u "$RUNNER_TEMP")/upterm"
+          mkdir -p "$work"
+          curl -fsSL https://github.com/owenthereal/upterm/releases/latest/download/upterm_windows_amd64.tar.gz -o "$work/upterm.tar.gz"
+          tar -xzf "$work/upterm.tar.gz" -C "$work"
+          printf '%s\n' "$SSH_PUBLIC_KEY" > "$work/authorized_keys"
+          cat > "$work/known_hosts" <<'EOF'
+          @cert-authority uptermd.upterm.dev ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICiecex8Dq718eSe1CCLgLvDmI7AagvCtax7brPFWkh4
+          @cert-authority [uptermd.upterm.dev]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICiecex8Dq718eSe1CCLgLvDmI7AagvCtax7brPFWkh4
+          EOF
+          rm -f "$PWD/.upterm-continue"
+          export CHERE_INVOKING=1 MSYS2_PATH_TYPE=inherit
+          "$work/upterm.exe" host --detach --accept --output json --name quark-interactive \
+            --full-access --authorized-keys "$work/authorized_keys" \
+            --server ssh://uptermd.upterm.dev:22 --known-hosts "$work/known_hosts" \
+            --join-timeout 15m -- bash -l > "$work/session.json"
+          cat "$work/session.json"
+
+      - name: Publish interactive session info
+        if: github.event_name == 'workflow_dispatch' && inputs.interactive && inputs.ssh_public_key != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: upterm-session
+          path: ${{ runner.temp }}/upterm/session.json
+          retention-days: 1
+
+      - name: Wait for interactive session to finish
+        if: github.event_name == 'workflow_dispatch' && inputs.interactive && inputs.ssh_public_key != ''
+        shell: bash
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          work="$(cygpath -u "$RUNNER_TEMP")/upterm"
+          marker="$PWD/.upterm-continue"
+          trap '"$work/upterm.exe" session stop quark-interactive >/dev/null 2>&1 || true' EXIT
+          echo "Waiting for guest to create $marker"
+          while [[ ! -f "$marker" ]]; do sleep 2; done
+          rm -f "$marker"
+
+      - name: Interactive SSH session (actor key)
+        if: github.event_name == 'workflow_dispatch' && inputs.interactive && inputs.ssh_public_key == ''
         uses: owenthereal/action-upterm@v2
         timeout-minutes: 60
         with:
@@ -76,7 +125,7 @@ jobs:
         shell: cmd
         run: |
           call "${{ steps.vs.outputs.vs }}\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
-          "${{ steps.vs.outputs.msbuild }}" "src\QUARK ENGINE.sln" /t:Rebuild /p:Configuration=DX11-AVX /p:Platform=x64 /m:4 /p:CL_MPCount=4 /nologo /v:minimal
+          "${{ steps.vs.outputs.msbuild }}" "src\QUARK ENGINE.sln" /t:Rebuild /p:Configuration=DX11-AVX /p:Platform=x64 /p:PlatformToolset=v145 /m:4 /p:CL_MPCount=4 /nologo /v:minimal
           exit /b %ERRORLEVEL%
 
       - name: Upload build artifacts
