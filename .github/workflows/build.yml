@@ -76,7 +76,7 @@ jobs:
         shell: cmd
         run: |
           call "${{ steps.vs.outputs.vs }}\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
-          "${{ steps.vs.outputs.msbuild }}" "src\QUARK ENGINE.sln" /t:Rebuild /p:Configuration=DX11-AVX /p:Platform=x64 /p:VCToolsVersion=${{ steps.vs.outputs.vctools }} /m:4 /p:CL_MPCount=4 /nologo /v:minimal
+          "${{ steps.vs.outputs.msbuild }}" "src\QUARK ENGINE.sln" /t:Rebuild /p:Configuration=DX11-AVX /p:Platform=x64 /m:4 /p:CL_MPCount=4 /nologo /v:minimal
           exit /b %ERRORLEVEL%
 
       - name: Upload build artifacts
