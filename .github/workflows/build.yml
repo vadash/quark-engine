@@ -54,6 +54,7 @@ jobs:
             throw "No MSVC 14.x toolset found under $vsPath"
           }
 
+          "vs=$vsPath" >> $env:GITHUB_OUTPUT
           "msbuild=$msbuild" >> $env:GITHUB_OUTPUT
           "vctools=$($toolset.Name)" >> $env:GITHUB_OUTPUT
           "MSBUILD_EXE=$msbuild" >> $env:GITHUB_ENV
