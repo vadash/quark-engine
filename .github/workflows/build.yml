@@ -1,3 +1,32 @@
+# Build the DX11-AVX x64 engine on a Windows runner.
+#
+# Interactive SSH debugging (manual dispatch only):
+#   1. Create an ephemeral key pair locally:
+#        ssh-keygen -t ed25519 -N "" -f quark-upterm-key
+#   2. Start the workflow with the public key:
+#        gh workflow run build.yml -f interactive=true \
+#          -f "ssh_public_key=$(cat quark-upterm-key.pub)"
+#   3. Wait for the "Publish interactive session info" step, then download
+#      the artifact and read sshCommand from session.json:
+#        gh run download <run-id> -n upterm-session
+#   4. Connect with the matching private key. Save the two @cert-authority
+#      lines from the custom-key session step below as quark-upterm-known_hosts:
+#        ssh -i quark-upterm-key \
+#          -o UserKnownHostsFile=quark-upterm-known_hosts \
+#          <session-user>@uptermd.upterm.dev
+#      Run commands without a PTY with:
+#        ssh -i quark-upterm-key \
+#          -o UserKnownHostsFile=quark-upterm-known_hosts \
+#          <session-user>@uptermd.upterm.dev "command"
+#      The checkout is at D:\a\quark-engine\quark-engine. The session allows
+#      command execution, file transfer, and loopback forwarding for the key
+#      in ssh_public_key only.
+#   5. Build manually if needed, then create .upterm-continue in the checkout
+#      root. The "Wait for interactive session to finish" step exits, and the
+#      workflow runs a clean rebuild and uploads the exe/pdb artifact.
+#   Without ssh_public_key, the workflow uses owenthereal/action-upterm and
+#   authorizes the triggering GitHub actor's registered SSH keys instead.
+#   Never commit the private key.
 name: Build
 
 on:
