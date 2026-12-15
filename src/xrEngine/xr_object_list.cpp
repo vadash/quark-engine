@@ -247,7 +247,6 @@ void CObjectList::Update(bool bForce)
 			Device.Statistic->UpdateClient_updated = 0;
 
 			Objects& crows = m_crows[0];
-			Objects* workload = nullptr;
 			{
 
 				Objects& crows1 = m_crows[1];
@@ -276,25 +275,24 @@ void CObjectList::Update(bool bForce)
 #endif
 
 				Device.Statistic->UpdateClient_crows = crows.size();
-				if (!psDeviceFlags.test(rsDisableObjectsAsCrows))
-					workload = &crows;
-				else
-				{
-					workload = &objects_active;
+				const bool update_all = psDeviceFlags.test(rsDisableObjectsAsCrows);
+				if (update_all)
 					clear_crow_vec(crows);
-				}
 
 				Device.Statistic->UpdateClient.Begin();
 				Device.Statistic->UpdateClient_active = objects_active.size();
 				Device.Statistic->UpdateClient_total = objects_active.size() + objects_sleeping.size();
 
-				START_PROFILE("CObjectList/Copy update workload");
-				m_update_workload.clear_and_reserve();
-				m_update_workload.insert(
-					m_update_workload.end(), workload->begin(), workload->end());
+				START_PROFILE("CObjectList/Prepare update workload");
+				if (update_all)
+					m_update_workload = objects_active;
+				else
+				{
+					// Update callbacks can queue crows for the next frame.
+					m_update_workload.clear_not_free();
+					m_update_workload.swap(crows);
+				}
 				STOP_PROFILE;
-
-				crows.clear_not_free();
 
 				for (Objects::iterator i = m_update_workload.begin(); i != m_update_workload.end(); ++i)
 				{
