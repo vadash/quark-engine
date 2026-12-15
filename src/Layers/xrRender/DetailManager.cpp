@@ -782,14 +782,21 @@ void CDetailManager::UpdateVisibleM()
 	for (u32 variant = 0; variant < 3; ++variant)
 		for (xr_vector<VisibleSlotItems>& vis : m_visibles[variant])
 		{
-			if (variant || !m_grass_tile_shift)
-				std::sort(vis.begin(), vis.end(), nearer);
 			if (!m_grass_tile_shift)
+			{
+				std::sort(vis.begin(), vis.end(), nearer);
 				continue;
-			// Variant 0 and the last band of the others go tile by tile (the pass switches the tile predicate between
-			// them), nearer tiles first. The band edges still split the lists: the tail past the last edge is reordered.
-			const auto first = variant ? std::lower_bound(vis.begin(), vis.end(), far_band_edges[far_bands - 1],
-				[](const VisibleSlotItems& visible, float distance) { return visible.slot->distance < distance; }) : vis.begin();
+			}
+			// Only the last band uses tile predicates for wave grass. Variant 0 is tiled throughout.
+			auto first = vis.begin();
+			if (variant)
+			{
+				first = std::partition(vis.begin(), vis.end(), [](const VisibleSlotItems& visible)
+				{
+					return visible.slot->distance < far_band_edges[far_bands - 1];
+				});
+				std::sort(vis.begin(), first, nearer);
+			}
 			const int eye_x = iFloor(pass.eye.x / dm_slot_size + .5f) >> m_grass_tile_shift;
 			const int eye_z = iFloor(pass.eye.z / dm_slot_size + .5f) >> m_grass_tile_shift;
 			std::sort(first, vis.end(), [&](const VisibleSlotItems& a, const VisibleSlotItems& b)
