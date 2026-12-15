@@ -1,25 +1,25 @@
 # Quark Engine FPS findings and implementation batches
 
-**Start with A1 in a crowded scene.** The default forward visibility cache still leaves a second spatial query and distance sort on the render thread. If a GPU capture shows that screen-space passes dominate, start with B1 instead.
+**Batches A and B are implemented.** Compare Batch B with `49755ab` on the same DLSS preset. Start with an empty area, a lit settlement and a route through changing rain. In-game performance and image quality still need measurement.
 
-This is a static source review of revision `a11dbd05b114`, targeting `DX11-AVX | x64` with Anomaly and GAMMA. All 18 proposals are open. The plan separates contact shadow work into skipping empty passes (B1) and reducing copies on active frames (D2). No engine changes, game runs or performance measurements accompanied this review. Priorities and risk assessments are estimates. Line numbers refer to the reviewed revision. Check the named functions against the current branch before starting work.
+This plan targets `DX11-AVX | x64` with Anomaly, GAMMA and DLSS. The original review used `a11dbd05b114`. Source line numbers for open proposals refer to that revision. DLSS bypasses native TAA, so D1 is out of scope. Keep motion vectors, HUD masks and previous poses. Contact shadows run at internal resolution. Blur runs after DLSS at display-relative sizes.
 
 ## Suggested order
 
-| Batch | Work in suggested order | Primary benefit | Main risk |
+| Batch | Work | Primary benefit | Main risk |
 | --- | --- | --- | --- |
-| A | A1 forward query, A2 grass sorting, A3 grass predicates, A4 object lists | Less CPU work at current quality | Reusing state across views or changing order |
-| B | B1 empty contact shadows, B2 fullscreen geometry, B3 rain | Fewer GPU passes and driver calls, less CPU work in rain | Stale history and shader compatibility |
-| C | C1 bone palettes, C2 tree constants, C3 local light queries | Lower submission cost in crowds, forests and settlements | Cache invalidation and shadow coverage |
-| D | D1 native TAA, D2 contact shadow history, D3 blur levels | Lower GPU bandwidth and pixel cost | Temporal artifacts and mod shader inputs |
-| E | E1 portal visibility, E2 tree instancing, E3 grass instance buffers | Larger reductions in traversal and draw calls | Rendering correctness and material compatibility |
-| Profile first | P1 NPC visual memory, P2 scheduler statistics | Smoother simulation in populated areas | Changes to Lua observations or scheduling |
+| A (implemented) | A1 forward query, A2 grass sorting, A3 grass predicates, A4 object lists | Less CPU work | Visibility and update order |
+| B (implemented) | B1 empty contact shadows, B2 fullscreen geometry, B3 rain, B4 light ordering | Fewer passes and buffer maps, less CPU work in rain | Shadow history and light selection |
+| C (next) | C1 bone palettes, C2 tree constants | Lower submission cost in crowds and forests | Cache invalidation |
+| D | Investigate D3 blur levels before D2 active contact shadow history | Lower GPU bandwidth and pixel cost | Mod shader inputs and temporal artifacts |
+| E | E1 portal visibility, E2 tree instancing, E3 grass instance buffers | Less traversal and fewer draw calls | Rendering correctness and material compatibility |
+| Profile first | C3 local light queries, P1 NPC visual memory, P2 scheduler statistics | Lower frame times in populated areas | Shadow coverage, Lua observations and scheduling |
 
 Treat each item as a separate experiment. Compare the same save, camera path, weather, graphics preset, resolution, upscaler and mod list. Record the revision and hardware. Keep changes that reduce frame time consistently without a visible regression or a worse p99. Recheck the bottleneck after each batch.
 
 ## Measuring a change
 
-Use the [build guide](../BUILDING.md) for the regular and Tracy configurations and the [installation guide](../README.md) for the game setup. Use the regular build for final timings. Warm shaders and caches, disable the frame cap and VSync for throughput comparisons, and keep latency settings constant.
+Use the [manual Windows workflow](../.github/workflows/build.md) for release builds and the [installation guide](../README.md) for game setup. Use the regular build for final timings. Warm shaders and caches, disable the frame cap and VSync for throughput comparisons, and keep latency settings constant.
 
 | Scene | What to inspect |
 | --- | --- |
@@ -45,79 +45,38 @@ Close the console and leave the game unpaused. The command alternates states, ex
 
 ## Batch A — Remove repeated CPU work
 
-### A1. Reuse the ordered dynamic snapshot in the forward pass
-
-`src/Layers/xrRenderPC_R4/r4_R_render.cpp:39`, `:59`, `:104`, `:315`, `:1004` in `render_main` and `render_forward`. The switch defaults to 1 in `src/Layers/xrRender/xrRender_console.cpp:207`.
-
-The opaque pass caches visible renderables and their frustums. The forward pass still calls `q_frustum`, calculates distance keys for renderables and lights, sorts them, and copies the sorted pointers back. The cache bypass starts later, at dynamic visibility testing. The earlier ordered list also drives the rotating `uLastLTRACK` lighting update.
-
-**Change.** On a valid same-view cache hit, reuse the opaque ordering for light tracking and the existing visibility records for submission. Consider retaining only the ordered count and the next lighting candidate if that is sufficient. Preserve the current-view entity update, tracker advancement, portal traversal and static submission. The shared `lstRenderables` scratch list can be overwritten by shadow work in `src/Layers/xrRender/r__dsgraph_render.cpp:1025`. Check snapshot lifetime and invalidate on view changes.
-
-**Check.** Compare `render_main/q_frustum` and `render_main/sort_dynamic` in Tracy. Expect the duplicate work to disappear on a hit. Check transparent objects and lighting with reuse on and off, empty lists, depth prefill, fast turns and the second viewport.
-
-### A2. Sort each grass distance range once
-
-`src/Layers/xrRender/DetailManager.cpp:781` in `UpdateVisibleM`, with band definitions in `src/Layers/xrRender/DetailManager.h:322`.
-
-With tiling active, variants 1 and 2 sort the whole list by distance and then sort the far tail again by tile distance, tile key and slot distance. Variant 0 already skips the first sort.
-
-**Change.** Partition variants 1 and 2 at the existing final band threshold. Sort the near prefix by the current distance comparator and the far suffix by the current tile comparator. Keep tie breaks, the exact threshold and the untiled path. Compare against the original on short lists and scenes with few distant slots, where partitioning can cost more than it saves.
-
-**Check.** Compare ordered slot IDs per band, visible counts, tile boundaries and grass CPU time while moving across a band edge. Watch for changes in overdraw. `sort_near_instances` at `src/Layers/xrRender/DetailManager.cpp:666` also computes distance twice per near instance. Its count-and-fill design avoids moving entries, so measure before adding temporary storage.
-
-### A3. Filter grass tiles before building occlusion boxes
-
-`src/Layers/xrRenderDX10/dx10DetailManager_VS.cpp:924` in `query_grass_tiles`, with tile construction in `src/Layers/xrRender/DetailManager.cpp:813`.
-
-The renderer grows the predicate pool and uploads 36 vertices per tile for up to 4,096 tiles. It then skips tiles below 16,384 indices and boxes too close to the camera. Those rejected tiles already consumed CPU preparation and upload space.
-
-**Change.** Apply the two eligibility tests before pool growth and vertex generation. Compact eligible tile indices, retain the original cap and key associations, and skip the vertex lock when none qualify. Keep previous-query lookup by tile key, both predicate pools and nonblocking `GetData`. Clear stale associations even on an empty frame.
-
-**Check.** Compare candidate count, eligible count and uploaded vertices. Query draws should stay the same for the same inputs. Check camera-near grass, sparse fields, dense occluded fields and rapid movement. Consider a reusable cube mesh only if box preparation remains expensive.
-
-### A4. Swap the crow update list into the workload
-
-`src/xrEngine/xr_object_list.cpp:275` in `CObjectList::Update`.
-
-After merging the crow queues, the engine copies the selected pointers into `m_update_workload` and clears the crow vector. In normal crow mode the source is disposable. In full active-object mode it remains authoritative.
-
-**Change.** Clear the previous workload and swap buffers with the merged crow vector in crow mode. Keep the snapshot copy for `objects_active`. Preserve the separate flag-reset pass before `SingleUpdate` so callbacks can schedule objects for the next frame.
-
-**Check.** Compare `CObjectList/Copy update workload` and update order with both modes, including parent-child updates, requeueing during callbacks and deferred destruction. Expect a small gain unless the workload is large.
+| Change | Commit | What to check |
+| --- | --- | --- |
+| A1. Reuse the opaque lighting candidate and skip the forward query and sort on a cache hit | `f6927fe` | Compare `render_main/q_frustum` and `render_main/sort_dynamic`. Check transparency, lighting, empty lists, depth prefill, fast turns and the second viewport. |
+| A2. Sort near and tiled grass ranges independently | `176cc2d` | Compare slot order, tile boundaries, overdraw and CPU time as the camera crosses a band edge. |
+| A3. Build occlusion boxes only for eligible grass tiles | `4743bd2` | Compare uploaded vertices and draw counts in sparse and dense fields. Check near grass and rapid movement. |
+| A4. Swap the merged crow queue into the update workload | `49755ab` | Check update order in both modes, parent and child updates, callback requeueing and deferred destruction. |
 
 ## Batch B — Skip unused effects and repeated setup
 
-### B1. Skip local contact shadows with no active light slots
+### B1. Skip empty local contact shadows
 
-`src/Layers/xrRenderPC_R4/r4_R_render.cpp:879`, `src/Layers/xrRender/rendertarget_phase_blur.cpp:616`, `:829`, `:857`, `:880`, and `src/Layers/xrRenderPC_R4/blender_blur.cpp:418`.
+`phase_ssfx_sss_ext` in `src/Layers/xrRender/rendertarget_phase_blur.cpp` checks the eight slots after refresh and removal. Empty frames skip two shadow draws, two texture copies and the combine draw. The empty state uses white output and neutral history for both groups. Directional contact shadows are independent.
 
-With SSFX SSS installed, `ps_ssfx_sss_quality.w > 0` and the main viewport active, `phase_ssfx_sss_ext` draws two screen-sized shadow passes, copies both results and combines them. This happens even when all eight slots are empty. Selection runs periodically and occupied slots persist between refreshes.
-
-**Change.** Determine occupancy after slot maintenance, including removals. Skip the draws and copies if no slot contributes. Initialize or restore neutral output on entry to the empty state and reset or seed both history surfaces before they are sampled again. The disabled path at `r4_R_render.cpp:886` clears the combined target to white. Verify the neutral history values against the installed shader pack. Investigate skipping an empty group of four only after checking how the combine shader reads it.
-
-**Check.** Capture empty, partially occupied and full scenes. Move from zero to one light and back, cross the range threshold, toggle the effect and reload a save. Check for stale shadows or a flash on the first active frame.
-
-**Separate correctness issue.** `SortLights` at `rendertarget_phase_blur.cpp:5` combines two less-than comparisons with `&&`. This fails the strict weak ordering required by `std::sort`. Confirm intended priority and distance precedence before switching to a lexicographic comparator. Measure the empty-pass change separately because different light selection changes the workload.
+**Check.** Capture empty, partially occupied and full scenes. Move from zero to one light and back, cross the range threshold, toggle local shadows, reload a save and change DLSS resolution. Check both groups for stale shadows or a flash on the first active frame.
 
 ### B2. Reuse fullscreen geometry
 
-`src/Layers/xrRender/R_DStreams.cpp:46` and `src/Layers/xrRender/rendertarget_phase_blur.cpp:38`.
+Each horizontal and vertical blur pair shares one quad. The three active local shadow draws share another. This reduces vertex buffer maps from six to three for blur and from three to one for active local shadows. All six blur draws and their shader inputs remain in use.
 
-Each `RCache.Vertex.Lock` and `Unlock` maps and unmaps the dynamic vertex buffer. Several adjacent passes rebuild identical four-vertex quads. The six blur draws use three sizes. The three extended shadow draws use the same size.
+**Check.** Compare map counts and CPU submission time. Inspect image edges and texture alignment after resizing and changing DLSS presets.
 
-**Change.** First reuse a single quad within consecutive compatible passes while its buffer range remains valid. For wider reuse, consider immutable geometry or a fullscreen triangle generated by `SV_VertexID`. Preserve the vertex layout, UVs, color, depth, viewport scaling and custom shader inputs.
+### B3. Share rain parameters within a view
 
-**Check.** Compare map counts and CPU submission time. Inspect image edges and texture alignment at native resolution, with an upscaler and after resizing.
+`dxRainRender::Render` and `CEffect_Rain::Born` share the wind, gust, camera origin and speed factors across new and respawning drops. Each drop keeps its random position, direction, speed and collision query. The vertex reservation covers all live drops while density falls.
 
-### B3. Calculate common rain parameters once per view
+**Check.** Measure CPU time during rain onset, sustained rain, falling density and fast camera movement. Check splashes, indoor cover and moving objects.
 
-`src/Layers/xrRender/dxRainRender.cpp:58`, `src/xrEngine/Rain.cpp:82`, `:108`, `:143`. The live rendering loop is in `dxRainRender.cpp`.
+### B4. Order local shadow candidates by priority and distance
 
-Each `Born` call samples the same frame's wind and Perlin gust, computes trigonometric offsets, projects the camera position and calculates a common speed multiplier. Births also perform individual collision queries. Density increases can create many drops in one frame.
+When filling free slots, lights whose range contains the camera come first. Within each priority, nearer lights come first. This fixes the invalid sort comparator and can change which lights receive contact shadows. Existing slots persist between refreshes.
 
-**Change.** Prepare the shared wind axis, offsets, camera origin and speed factors once for a render invocation that needs births. Preserve random draw order and per-drop direction, speed and collision. Reserve the target item capacity when growing. Consider reusing the normalized direction for line geometry after verifying the length assumptions. Profile collision separately before considering batched static queries.
-
-**Check.** Measure CPU time during rain onset, sustained rain, declining density and fast camera movement. Check splash positions, indoor cover and moving objects.
+**Check.** Compare more than eight eligible lights with mixed priorities and equal distances. Check selection as the camera crosses a light's range. Separate selection changes from B1 timing comparisons.
 
 ## Batch C — Reduce repeated scene submission work
 
@@ -152,24 +111,6 @@ A point light can export six shadow faces. Static casters already have a cache a
 **Check.** Compare `fsLightTraverse`, visible faces, empty maps, cache reuse and shadow draw counts. Inspect moving lights, sector boundaries, offscreen contributions, GI and volumetrics. A broad parent query may lose when only one face survives.
 
 ## Batch D — Reduce GPU memory traffic
-
-### D1. Alternate native TAA history surfaces
-
-`src/Layers/xrRender/rendertarget_phase_smaa.cpp:122`, `:156`, `src/Layers/xrRenderPC_R4/blender_smaa.cpp:55`, `src/Layers/xrRenderPC_R4/r4_rendertarget.cpp:671` and `src/Layers/xrRenderPC_R4/r4_rendertarget_phase_combine.cpp:669`.
-
-Native SSFX TAA copies prepared motion data from `rt_ssfx_accum` to `rt_ssfx_taa`, then copies the blended image into `rt_ssfx_prev_frame` before sharpening. DLSS and FSR bypass this path. The preparation pass can sample the old `rt_ssfx_taa`, and sharpening reads the newly blended history.
-
-**Change.** Alternate compatible read and write surfaces and update the named shader bindings. Preserve the old input until the draw completes, ensure sharpening sees the current result, and account for other users of shared scratch targets. Keep history seeding after load and reset. Check HDR, MSAA, resource formats and sizes before swapping anything.
-
-For SDR without MSAA, the two copies move a logical `2 × (8 + 4) = 24` bytes per pixel including reads and writes. These estimates exclude additional history initialization and depth copies. Physical traffic depends on caching and compression.
-
-| Resolution | MB per frame | GB/s at 120 FPS |
-| --- | ---: | ---: |
-| 1920 × 1080 | 49.8 | 5.97 |
-| 2560 × 1440 | 88.5 | 10.62 |
-| 3840 × 2160 | 199.1 | 23.89 |
-
-**Check.** Compare GPU pass times and copy events. Test camera motion, save transitions, resizing, HDR and switching upscalers. Inspect ghosting and first-frame history.
 
 ### D2. Rotate extended contact shadow history
 
