@@ -185,11 +185,18 @@ void FTreeVisual::Render(float LOD)
 	RCache.tree.set_m_xform_v(xform_v); // matrix
 	float s = ps_r__Tree_SBC;
 	RCache.tree.set_m_xform(xform); // matrix
-	RCache.tree.set_consts(tvs.scale, tvs.scale, 0, 0); // consts/scale
-	RCache.tree.set_wave(tvs.wave); // wave
-	RCache.tree.set_wind(tvs.wind); // wind
-
+	s *= 1.3333f;
 	R_tree& tree = RCache.tree;
+	tree.set_c_scale(s * c_scale.rgb.x, s * c_scale.rgb.y, s * c_scale.rgb.z, s * c_scale.hemi);
+	tree.set_c_bias(s * c_bias.rgb.x, s * c_bias.rgb.y, s * c_bias.rgb.z, s * c_bias.hemi);
+	tree.set_c_sun(s * c_scale.sun, s * c_bias.sun, 0, 0);
+
+	if (tree.animation_frame == Device.dwFrame && tree.named_resolved)
+		return;
+	tree.animation_frame = Device.dwFrame;
+	tree.set_consts(tvs.scale, tvs.scale, 0, 0);
+	tree.set_wave(tvs.wave);
+	tree.set_wind(tvs.wind);
 	if (!tree.named_resolved)
 	{
 		tree.c_prev_wave = RCache.get_c(c_prev_wave);
@@ -202,12 +209,6 @@ void FTreeVisual::Render(float LOD)
 
 	RCache.set_c(tree.c_prev_wave, prev_tvs.wave);
 	RCache.set_c(tree.c_prev_wind, prev_tvs.wind);
-
-	s *= 1.3333f;
-	RCache.tree.set_c_scale(s * c_scale.rgb.x, s * c_scale.rgb.y, s * c_scale.rgb.z, s * c_scale.hemi); // scale
-	RCache.tree.set_c_bias(s * c_bias.rgb.x, s * c_bias.rgb.y, s * c_bias.rgb.z, s * c_bias.hemi); // bias
-	RCache.tree.set_c_sun(s * c_scale.sun, s * c_bias.sun, 0, 0); // sun
-
 
 	if (tvs.bender_count)
 	{

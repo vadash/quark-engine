@@ -639,6 +639,8 @@ void CDetailManager::hw_Render_dump_impl(const Fvector4& consts, const Fvector4&
 					//	as it is done for DX9
 					if (bind_pass_constants)
 					{
+						// A shared table can keep the tree bindings while grass replaces their values.
+						RCache.tree.animation_frame = Device.dwFrame - 1;
 						RCache.set_c(c_consts, consts);
 						RCache.set_c(c_wave, wave);
 						RCache.set_c(c_wind, wind);

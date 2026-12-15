@@ -25,6 +25,7 @@ void R_tree::unmap()
 	c_benders_pos = 0;
 	c_benders_prev_pos = 0;
 	named_resolved = false;
+	animation_frame = u32(-1);
 }
 
 void R_tree::set_m_xform_v(Fmatrix& mat)

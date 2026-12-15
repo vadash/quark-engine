@@ -21,6 +21,7 @@ public:
 	R_constant* c_benders_pos;
 	R_constant* c_benders_prev_pos;
 	bool named_resolved;
+	u32 animation_frame;
 
 public:
 	R_tree();
