@@ -33,28 +33,28 @@ void CRender::render_main(Fmatrix& m_ViewProjection, bool _fportals)
 	// Main pass: the static subtrees go to the workers while the dynamic objects are tested here
 	const bool parallel_statics = mt_tasks::on(mt_tasks::main_static) && phase == PHASE_NORMAL && pmask[0] &&
 		pLastSector && xr_jobs::worker_count() > 0;
-	// Forward geometry uses the same camera and world visibility snapshot later in
-	// this frame. Reuse only the dynamic HOM/frustum result; keep the original
-	// portal/static submission path untouched for GAMMA render compatibility.
+	// Only the matching forward pass can consume the opaque pass's visibility and lighting snapshot.
 	const bool reuse_forward_dynamic_visibility =
 		ps_r__forward_visibility_reuse && !_fportals && phase == PHASE_NORMAL &&
-		m_forwardDynamicVisibilityValid && m_forwardDynamicVisibilityFrame == Device.dwFrame;
+		m_forwardDynamicVisibilityValid && m_forwardDynamicVisibilityFrame == Device.dwFrame &&
+		m_forwardSecondViewport == Device.m_SecondViewport.IsSVPFrame() &&
+		memcmp(&m_forwardViewProjection, &m_ViewProjection, sizeof(Fmatrix)) == 0;
+	m_forwardDynamicVisibilityValid = false;
 	const bool capture_forward_dynamic_visibility =
 		ps_r__forward_visibility_reuse && _fportals && phase == PHASE_NORMAL;
 	if (capture_forward_dynamic_visibility)
 	{
 		m_forwardDynamicVisibility.clear_not_free();
-		m_forwardDynamicVisibilityValid = false;
+		m_forwardViewProjection = m_ViewProjection;
+		m_forwardSecondViewport = Device.m_SecondViewport.IsSVPFrame();
 	}
 
 	// Calculate sector(s) and their objects
 	if (pLastSector)
 	{
-		//!!!
-		//!!! BECAUSE OF PARALLEL HOM RENDERING TRY TO DELAY ACCESS TO HOM AS MUCH AS POSSIBLE
-		//!!!
+		// Delay access to HOM while it renders in parallel.
+		if (!reuse_forward_dynamic_visibility)
 		{
-
 			// Traverse object database. Keep query and sorting separately visible in
 			// CPU profiles because both scale with populated GAMMA scenes.
 			START_PROFILE("render_main/q_frustum");
@@ -96,33 +96,34 @@ void CRender::render_main(Fmatrix& m_ViewProjection, bool _fportals)
 
 			STOP_PROFILE;
 
-			// Determine visibility for dynamic part of scene
-			set_Object(0);
-			u32 uID_LTRACK = 0xffffffff;
-			if (phase == PHASE_NORMAL)
+		}
+
+		set_Object(0);
+		if (phase == PHASE_NORMAL)
+		{
+			++uLastLTRACK;
+			ISpatial* tracked = m_forwardLightTrack;
+			if (!reuse_forward_dynamic_visibility)
 			{
-				uLastLTRACK ++;
-				if (lstRenderables.size()) uID_LTRACK = uLastLTRACK % lstRenderables.size();
+				const u32 count = lstRenderables.size();
+				tracked = count ? lstRenderables[uLastLTRACK % count] : nullptr;
+				// Shadows overwrite lstRenderables. The rotation includes lights and culled objects.
+				if (capture_forward_dynamic_visibility)
+					m_forwardLightTrack = count ? lstRenderables[(uLastLTRACK + 1u) % count] : nullptr;
+			}
 
-				// update light-vis for current entity / actor
-				CObject* O = g_pGameLevel->CurrentViewEntity();
-				if (O)
-				{
-					CROS_impl* R = (CROS_impl*)O->ROS();
-					if (R) R->update(O);
-				}
+			CObject* O = g_pGameLevel->CurrentViewEntity();
+			if (O)
+			{
+				CROS_impl* R = (CROS_impl*)O->ROS();
+				if (R) R->update(O);
+			}
 
-				// update light-vis for selected entity
-				// track lighting environment
-				if (lstRenderables.size())
-				{
-					IRenderable* renderable = lstRenderables[uID_LTRACK]->dcast_Renderable();
-					if (renderable)
-					{
-						CROS_impl* T = (CROS_impl*)renderable->renderable_ROS();
-						if (T) T->update(renderable);
-					}
-				}
+			IRenderable* renderable = tracked ? tracked->dcast_Renderable() : nullptr;
+			if (renderable)
+			{
+				CROS_impl* T = (CROS_impl*)renderable->renderable_ROS();
+				if (T) T->update(renderable);
 			}
 		}
 

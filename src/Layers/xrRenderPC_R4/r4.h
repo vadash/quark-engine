@@ -358,7 +358,10 @@ private:
 	// Keep an owning camera-pass snapshot so transparent/priority-1 submission can
 	// reuse the exact visible set without retaining pointers into mutable sectors.
 	xr_vector<ForwardDynamicVisibilityItem> m_forwardDynamicVisibility;
+	Fmatrix m_forwardViewProjection;
+	ISpatial* m_forwardLightTrack = nullptr;
 	u32 m_forwardDynamicVisibilityFrame;
+	bool m_forwardSecondViewport;
 	bool m_forwardDynamicVisibilityValid;
 
 	// Sun-shadow gather-once scratch. The three cascade frustums are prepared
