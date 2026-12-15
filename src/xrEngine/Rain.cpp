@@ -78,65 +78,34 @@ CEffect_Rain::~CEffect_Rain()
 	//::Render->model_Delete (DM_Drop);
 }
 
-void CEffect_Rain::Prepare(Fvector2& offset, Fvector3& axis, float W_Velocity, float W_Direction)
+void CEffect_Rain::Prepare(BirthParams& params, float radius, float speed)
 {
-	// Wind gust, to add variation.
-	float Wind_Gust = RainPerlin->GetContinious(Device.fTimeGlobal * 0.3f) * 2.0f;
+	const auto& env = *g_pGamePersistent->Environment().CurrentEnv;
+	const float direction = -env.wind_direction;
+	const float velocity = clampr(env.wind_velocity * 0.001f, 0.f, 1.f);
+	const float gust = RainPerlin->GetContinious(Device.fTimeGlobal * 0.3f) * 2.f;
+	const float pitch = drop_max_angle * clampr(velocity + gust, 0.f, 1.f);
+	params.axis.setHP(direction, pitch - PI_DIV_2);
 
-	// Wind velocity [ 0 ~ 1 ]
-	float Wind_Velocity = W_Velocity + Wind_Gust;
-
-	clamp(Wind_Velocity, 0.0f, 1.0f);
-
-	// Wind velocity controles the angle
-	float pitch = drop_max_angle * Wind_Velocity;
-	axis.setHP(W_Direction, pitch - PI_DIV_2);
-
-	// Get distance
-	float dist = _sin(pitch) * source_offset;
-	float C = PI_DIV_2 - pitch;
-	dist /= _sin(C);
-
-	// 0 is North
-	float fixNorth = W_Direction - PI_DIV_2;
-
-	// Set offset
-	offset.set(dist * _cos(fixNorth), dist * _sin(fixNorth));
+	const float distance = _sin(pitch) * source_offset / _sin(PI_DIV_2 - pitch);
+	const float north = direction - PI_DIV_2;
+	const Fvector view = Fvector().mad(Device.vCameraPosition, Device.vCameraDirection, 5.f);
+	params.origin.set(distance * _cos(north) + view.x, source_offset + Device.vCameraPosition.y,
+		distance * _sin(north) + view.z);
+	params.half_radius = radius * 0.5f;
+	params.spread = 1.5f - velocity;
+	params.speed = speed;
+	params.wind_factor = clampr(velocity * 1.5f, 0.5f, 1.f);
 }
 
-// Born
-void CEffect_Rain::Born(Item& dest, float radius, float speed)
+void CEffect_Rain::Born(Item& dest, const BirthParams& params)
 {
-	// Prepare correct angle and distance to hit the player
-	Fvector Rain_Axis = { 0, -1, 0 };
-	Fvector2 Rain_Offset;
-
-	float Wind_Direction = -g_pGamePersistent->Environment().CurrentEnv->wind_direction;
-
-	// Wind Velocity [ From 0 ~ 1000 to 0 ~ 1 ]
-	float Wind_Velocity = g_pGamePersistent->Environment().CurrentEnv->wind_velocity * 0.001f;
-	clamp(Wind_Velocity, 0.0f, 1.0f);
-
-	Prepare(Rain_Offset, Rain_Axis, Wind_Velocity, Wind_Direction);
-
-	// Camera Position
-	Fvector& view = Device.vCameraPosition;
-
-	// Random Position
-	float r = radius * 0.5f;
-	Fvector2 RandomP = { ::Random.randF(-r, r), ::Random.randF(-r, r) };
-
-	// Aim ahead of where the player is facing
-	Fvector FinalView = Fvector().mad(view, Device.vCameraDirection, 5.0f);
-
-	// Random direction. Higher angle at lower velocity
-	dest.D.random_dir(Rain_Axis, ::Random.randF(-drop_angle, drop_angle) * (1.5f - Wind_Velocity));
-
-	// Set final destination
-	dest.P.set(Rain_Offset.x + FinalView.x + RandomP.x, source_offset + view.y, Rain_Offset.y + FinalView.z + RandomP.y);
-
-	// Set speed
-	dest.fSpeed = ::Random.randF(drop_speed_min, drop_speed_max) * speed * clampr(Wind_Velocity * 1.5f, 0.5f, 1.0f);
+	const float r = params.half_radius;
+	const float x = ::Random.randF(-r, r);
+	const float z = ::Random.randF(-r, r);
+	dest.D.random_dir(params.axis, ::Random.randF(-drop_angle, drop_angle) * params.spread);
+	dest.P.set(params.origin.x + x, params.origin.y, params.origin.z + z);
+	dest.fSpeed = ::Random.randF(drop_speed_min, drop_speed_max) * params.speed * params.wind_factor;
 
 	// Born
 	float height = max_distance;

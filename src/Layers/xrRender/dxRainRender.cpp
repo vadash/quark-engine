@@ -91,15 +91,26 @@ void dxRainRender::Render(CEffect_Rain& owner)
 	Fvector3 f_rain_color = g_pGamePersistent->Environment().CurrentEnv->rain_color;
 	u32 u_rain_color = color_rgba_f(f_rain_color.x, f_rain_color.y, f_rain_color.z, factor_visual);
 
-	// born _new_ if needed
+	CEffect_Rain::BirthParams params;
+	bool prepared = false;
+	const auto spawn = [&](CEffect_Rain::Item& item)
+	{
+		if (!prepared)
+		{
+			owner.Prepare(params, rain_radius, _drop_speed);
+			prepared = true;
+		}
+		owner.Born(item, params);
+	};
+
 	float b_radius_wrap_sqr = _sqr((rain_radius * 1.5f));
 	if (owner.items.size() < current_items)
 	{
-		// owner.items.reserve		(desired_items);
+		owner.items.reserve(current_items);
 		while (owner.items.size() < current_items)
 		{
 			CEffect_Rain::Item one;
-			owner.Born(one, rain_radius, _drop_speed);
+			spawn(one);
 			owner.items.push_back(one);
 		}
 	}
@@ -113,7 +124,8 @@ void dxRainRender::Render(CEffect_Rain& owner)
 
 	// perform update
 	u32 vOffset;
-	FVF::LIT* verts = (FVF::LIT *)RCache.Vertex.Lock(desired_items * 4, hGeom_Rain->vb_stride, vOffset);
+	// When density falls, excess drops remain visible until they expire.
+	FVF::LIT* verts = (FVF::LIT *)RCache.Vertex.Lock(current_items * 4, hGeom_Rain->vb_stride, vOffset);
 	FVF::LIT* start = verts;
 	const Fvector& vEye = Device.vCameraPosition;
 	for (u32 I = 0; I < current_items; I++)
@@ -128,7 +140,7 @@ void dxRainRender::Render(CEffect_Rain& owner)
 		}
 		if (one.dwTime_Life < Device.dwTimeGlobal)
 		{
-			owner.Born(one, rain_radius, _drop_speed);
+			spawn(one);
 			if (current_items > desired_items) current_items--; // Out of life ( invalidated, never hit something, etc. )
 		}
 
