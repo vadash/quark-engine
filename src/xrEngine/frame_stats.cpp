@@ -361,11 +361,28 @@ void SFrameStats::report(const u32 top, SFrameReportSink& sink) const
 			"constant buffer uploads",
 			"constant buffer bytes uploaded",
 			"light sources tested for visibility",
+			"point shadows: lights with surviving faces",
+			"point shadows: surviving faces",
+			"point shadows: dynamic queries",
+			"point shadows: dynamic candidates",
+			"point shadows: rejected candidates",
 		};
 		sink.line("[frame_stats] renderer counters (per frame): %-44s %10s %10s", "counter", "avg", "max");
-		for (u32 index = 0; index < fcCounterCount; ++index)
+		for (u32 index = 0; index < fcPointParents; ++index)
 			sink.line("[frame_stats]   %-56s %10.2f %10llu", counter_names[index],
 				double(counter_sum[index]) / frame_count, (unsigned long long)counter_peak[index]);
+		if (deep_frames)
+		{
+			for (u32 index = fcPointParents; index < fcCounterCount; ++index)
+				sink.line("[frame_stats]   %-56s %10.2f %10llu", counter_names[index],
+					double(counter_sum[index]) / double(deep_frames), (unsigned long long)counter_peak[index]);
+			const double lights = double(counter_sum[fcPointParents]);
+			const double candidates = double(counter_sum[fcPointCandidates]);
+			if (lights > 0.0)
+				sink.line("[frame_stats]   per surviving point light: %.2f faces, %.2f queries, %.1f%% candidates rejected",
+					double(counter_sum[fcPointFaces]) / lights, double(counter_sum[fcPointQueries]) / lights,
+					candidates ? 100.0 * double(counter_sum[fcPointRejected]) / candidates : 0.0);
+		}
 
 		const double light_calls = double(counter_sum[fcLightSmapCalls]);
 		const double light_maps = double(counter_sum[fcLightMaps]);

@@ -195,6 +195,36 @@ void CRender::prepare_shadow_faces(xr_vector<light*>& faces, bool shadow_cache)
 	}
 
 	run_parallel(m_shadowFacesUsed, &CRender::gather_shadow_face, mt_tasks::light_faces);
+
+	if (g_frame_stats.deep)
+	{
+		// Count after the worker barrier. A spatial can pass several portal frustums.
+		static xr_unordered_flat_set<light*> parents;
+		parents.clear();
+		for (u32 i = 0; i < m_shadowFacesUsed; ++i)
+		{
+			const ShadowFace& face = m_shadowFaces[i];
+			if (face.L->flags.type != IRender_Light::OMNIPART)
+				continue;
+			parents.insert(face.L->omipart_parent);
+			g_frame_stats.count(fcPointFaces, 1);
+			if (!face.sector)
+				continue;
+
+			u32 accepted = 0;
+			ISpatial* last = nullptr;
+			for (const ShadowFaceDynamic& item : face.dynamics)
+			{
+				if (last != item.spatial)
+					++accepted;
+				last = item.spatial;
+			}
+			g_frame_stats.count(fcPointQueries, 1);
+			g_frame_stats.count(fcPointCandidates, face.spatials.size());
+			g_frame_stats.count(fcPointRejected, face.spatials.size() - accepted);
+		}
+		g_frame_stats.count(fcPointParents, parents.size());
+	}
 }
 
 // Job worker: the part of r_dsgraph_render_subspace() that only reads level data.

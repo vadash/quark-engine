@@ -78,6 +78,11 @@ enum EFrameCounter : u32
 	fcCBufferUploads,    // constant buffer uploads (Map + copy), all passes
 	fcCBufferBytes,      // bytes copied by those uploads
 	fcLightsTested,      // light sources given an occlusion test
+	fcPointParents,
+	fcPointFaces,
+	fcPointQueries,
+	fcPointCandidates,
+	fcPointRejected,
 	fcCounterCount
 };
 
