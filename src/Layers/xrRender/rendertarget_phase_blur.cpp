@@ -502,273 +502,152 @@ void CRenderTarget::phase_ssfx_sss()
 
 };
 
-void CRenderTarget::phase_ssfx_sss_ext(light_Package& LP)
+static bool update_sss_lights(light_Package& package, Fvector4 (&lights)[8])
 {
-	static shared_str strLights("lights_data");
-	static light* LightSlot[8];
-	static u32 sss_currentframe;
-
-    static auto OnLightDestroy = [](light* l)
-    {
-        for (int i = 0; i < 8; i++)
-        {
-            if (LightSlot[i] == l)
-                LightSlot[i] = nullptr;
-        }
-    };
-
-	void* LightData;
-
-	//Constants
-	u32 Offset = 0;
-	u32 C = color_rgba(255, 255, 255, 255);
-
-	float d_Z = EPS_S;
-	float d_W = 1.0f;
-	float w = upscaler::width();
-	float h = upscaler::height();
-
-	Fvector2 p0, p1;
-	p0.set(0.0f, 0.0f);
-	p1.set(1.0f, 1.0f);
-
-	u_setrt(rt_ssfx_sss_tmp, nullptr, nullptr, nullptr);
-
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Fill vertex buffer
-	FVF::TL* pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
-
-	// Draw COLOR
-	RCache.set_Element(s_ssfx_sss_ext->E[0]);
-
-	RCache.set_c("m_current", Matrix_current);
-	RCache.set_c("m_previous", Matrix_previous);
-	RCache.set_c("ssfx_sss", ps_ssfx_sss);
-	RCache.set_c("id_offset", 0);
-
-	Fvector4* Lights_Array;
+	static light* slots[8] = {};
+	static u32 next_refresh;
+	static auto on_destroy = [](light* destroyed)
 	{
-		RCache.get_ConstantDirect(strLights, 4 * sizeof(Fvector4) * 2, 0, 0, &LightData);
-		Lights_Array = (Fvector4*)LightData;
-	}
+		for (light*& slot : slots)
+			if (slot == destroyed)
+				slot = nullptr;
+	};
 
-	VERIFY(Lights_Array);
-
-	if (Lights_Array)
+	// Slot assignments persist between package refreshes.
+	static xr_vector<light*> candidates;
+	const bool refresh = Device.dwFrame > next_refresh;
+	if (refresh)
 	{
-		for (int slot = 0; slot < 8; slot++)
-			Lights_Array[slot].set(0, 0, 0, 0);
-
-		// Render thread only; reused so the per-frame sort does not allocate.
-		static xr_vector<light*> LightsSort;
-		LightsSort.clear();
-		bool CheckPackage = true;
-
-		if (Device.dwFrame > sss_currentframe)
+		next_refresh = Device.dwFrame + 2;
+		candidates.clear();
+		for (light* l : package.v_shadowed)
 		{
-			sss_currentframe = Device.dwFrame + 2;
-
-			xr_vector<light*>& source = LP.v_shadowed;
-			for (u32 it = 0; it < source.size(); it++)
+			if (l->omnipart_num == 0 && l->range > 1.5f && l->distance < 800 && l->flags.bActive)
 			{
-				light* L = source[it];
-
-				if (L->omnipart_num == 0 && L->range > 1.5f)
-				{
-					if (L->distance < 800 && L->flags.bActive)
-					{
-						L->distance_lpos = Device.vCameraPosition.distance_to(L->position);
-
-						if (L->distance_lpos <= L->range)
-							L->sss_priority = 0;
-						else
-							L->sss_priority = 1;
-
-						LightsSort.push_back(L);
-					}
-				}
-
-				// Refresh hierarchy ( Look for a better way? )
-				if (L->sss_refresh)
-				{
-					L->sss_refresh = false;
-					int done = 0;
-
-					for (u32 lit = 0; lit < source.size(); lit++)
-					{
-						light* L2 = source[lit];
-						if (L2->omipart_parent == L->omipart_parent)
-						{
-							L2->sss_id = L->sss_id;
-							done++;
-							if (done >= 6) break; // Update done.
-						}
-					}
-				}
+				l->distance_lpos = Device.vCameraPosition.distance_to(l->position);
+				l->sss_priority = l->distance_lpos <= l->range ? 0 : 1;
+				candidates.push_back(l);
 			}
 
-			// Sort Distance
-			std::sort(LightsSort.begin(), LightsSort.end(), SortLights);
-
-			for (int x = 0; x < LightsSort.size(); x++)
+			if (l->sss_refresh)
 			{
-				light* L = LightsSort[x];
-
-				bool Add = true;
-				int FreeSlot = -1;
-
-				for (int slot = 0; slot < 8; slot++)
+				l->sss_refresh = false;
+				int faces = 0;
+				for (light* face : package.v_shadowed)
 				{
-					if (LightSlot[slot])
-					{
-						if (LightSlot[slot] == L)
-						{
-							Add = false;
-							break;
-						}
-					}
-					else
-						FreeSlot = slot;
-				}
-
-				if (Add && FreeSlot > -1)
-				{
-					LightSlot[FreeSlot] = L;
-
-					L->sss_id = FreeSlot;
-                    L->sss_on_light_destroy.bind(OnLightDestroy);
-
-					if (L->flags.type == IRender_Light::OMNIPART)
-						L->sss_refresh = true;
+					if (face->omipart_parent != l->omipart_parent)
+						continue;
+					face->sss_id = l->sss_id;
+					if (++faces == 6)
+						break;
 				}
 			}
 		}
-		else
-		{
-			// Don't check the sorted package when the frame is skipped
-			CheckPackage = false;
-		}
 
-		for (int slot = 0; slot < 8; slot++)
+		std::sort(candidates.begin(), candidates.end(), SortLights);
+		for (light* l : candidates)
 		{
-			if (LightSlot[slot])
+			int free_slot = -1;
+			for (int i = 0; i < 8; ++i)
 			{
-				// Check if the light still exist on the sorted Light Package
-				bool Remove = true;
-
-				if (CheckPackage)
+				if (slots[i] == l)
 				{
-					for (int x = 0; x < LightsSort.size(); x++)
-					{
-						light* L = LightsSort[x];
-
-						if (L == LightSlot[slot])
-							Remove = false;
-					}
+					free_slot = -1;
+					break;
 				}
-				else
-				{
-					// The distance calc was skipped, check here instead
-					LightSlot[slot]->distance_lpos = Device.vCameraPosition.distance_to(LightSlot[slot]->position);
-					Remove = false;
-				}
-
-				float Dist = LightSlot[slot]->distance_lpos;
-
-				if (Dist > (LightSlot[slot]->range * 2.0f))
-					Remove = true;
-
-				// Remove Light
-				if (!LightSlot[slot]->flags.bActive || Remove)
-				{
-					if (LightSlot[slot]->flags.type == IRender_Light::OMNIPART)
-						LightSlot[slot]->sss_refresh = true;
-
-                    LightSlot[slot]->sss_id = -1;
-                    LightSlot[slot]->sss_on_light_destroy.clear();
-                    LightSlot[slot] = NULL;
-				}
-				else
-				{
-					// Update Light
-					Fvector L_pos;
-
-					Device.mView.transform_tiny(L_pos, LightSlot[slot]->position);
-
-					// Distance Atte ( Use MaxAtte if the light range is bigger than the max sort range )
-					float MaxAtte = 1.0f - (clampr((LightSlot[slot]->distance - 780) / -100, 0.f, 1.f));
-					float Atte = 1.0f - (clampr((Dist - LightSlot[slot]->range * 1.9f) / -(LightSlot[slot]->range / 2.0f), 0.f, 1.f));
-
-					// ( Reminder ) The value is inverted ( 1.0 = Fadeout ~ 0.0 = Full Visible )
-					Lights_Array[slot].set(L_pos.x, L_pos.y, L_pos.z, std::max(MaxAtte, Atte));
-
-				}
+				if (!slots[i])
+					free_slot = i;
 			}
+			if (free_slot < 0)
+				continue;
+
+			slots[free_slot] = l;
+			l->sss_id = free_slot;
+			l->sss_on_light_destroy.bind(on_destroy);
+			if (l->flags.type == IRender_Light::OMNIPART)
+				l->sss_refresh = true;
 		}
 	}
 
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
+	bool occupied = false;
+	for (int i = 0; i < 8; ++i)
+	{
+		light*& l = slots[i];
+		if (!l)
+			continue;
+		if (!refresh)
+			l->distance_lpos = Device.vCameraPosition.distance_to(l->position);
+		const float dist = l->distance_lpos;
+		if (!l->flags.bActive || dist > l->range * 2.f ||
+			(refresh && std::find(candidates.begin(), candidates.end(), l) == candidates.end()))
+		{
+			if (l->flags.type == IRender_Light::OMNIPART)
+				l->sss_refresh = true;
+			l->sss_id = -1;
+			l->sss_on_light_destroy.clear();
+			l = nullptr;
+			continue;
+		}
 
-	HW.pContext->CopyResource(rt_ssfx_sss_ext->pSurface, rt_ssfx_sss_tmp->pSurface);
-
-	// SSS Ext 2 -------------------------------------------------------
-
-	u_setrt(rt_ssfx_sss_tmp, nullptr, nullptr, nullptr);
-
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
-
-	// Draw COLOR
-	RCache.set_Element(s_ssfx_sss_ext->E[1]);
-
-	RCache.set_c("m_current", Matrix_current);
-	RCache.set_c("m_previous", Matrix_previous);
-	RCache.set_c("id_offset", 1);
-	RCache.get_ConstantDirect(strLights, 4 * sizeof(Fvector4) * 2, 0, 0, &LightData);
-
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
-
-	HW.pContext->CopyResource(rt_ssfx_sss_ext2->pSurface, rt_ssfx_sss_tmp->pSurface);
-
-	// Combine ---------------------------------------------------------
-
-	u_setrt(rt_ssfx_sss_tmp, nullptr, nullptr, nullptr);
-
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
-
-	// Draw COLOR
-	RCache.set_Element(s_ssfx_sss_ext->E[2]);
-
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
+		occupied = true;
+		Fvector pos;
+		Device.mView.transform_tiny(pos, l->position);
+		const float max_fade = 1.f - clampr((l->distance - 780) / -100, 0.f, 1.f);
+		const float fade = 1.f - clampr((dist - l->range * 1.9f) / -(l->range / 2.f), 0.f, 1.f);
+		lights[i].set(pos.x, pos.y, pos.z, std::max(max_fade, fade));
+	}
+	return occupied;
 }
 
+void CRenderTarget::clear_sss_ext()
+{
+	// Each channel multiplies a light's visibility. Both histories must restart fully lit.
+	const FLOAT white[4] = {1.f, 1.f, 1.f, 1.f};
+	HW.pContext->ClearRenderTargetView(rt_ssfx_sss_tmp->pRT, white);
+	HW.pContext->ClearRenderTargetView(rt_ssfx_sss_ext->pRT, white);
+	HW.pContext->ClearRenderTargetView(rt_ssfx_sss_ext2->pRT, white);
+	m_sss_ext_active = false;
+}
+
+void CRenderTarget::phase_ssfx_sss_ext(light_Package& LP)
+{
+	Fvector4 lights[8] = {};
+	if (ps_ssfx_sss_quality.w <= 0 || !update_sss_lights(LP, lights))
+	{
+		if (m_sss_ext_active)
+			clear_sss_ext();
+		return;
+	}
+
+	static shared_str strLights("lights_data");
+	const u32 offset = upload_screen_quad(float(upscaler::width()), float(upscaler::height()),
+		color_rgba(255, 255, 255, 255), g_combine->vb_stride);
+	for (int group = 0; group < 2; ++group)
+	{
+		u_setrt(rt_ssfx_sss_tmp, nullptr, nullptr, nullptr);
+		RCache.set_CullMode(CULL_NONE);
+		RCache.set_Stencil(FALSE);
+		RCache.set_Element(s_ssfx_sss_ext->E[group]);
+		RCache.set_c("m_current", Matrix_current);
+		RCache.set_c("m_previous", Matrix_previous);
+		RCache.set_c("ssfx_sss", ps_ssfx_sss);
+		RCache.set_c("id_offset", group);
+		RCache.set_ConstantData(strLights, 0, lights, sizeof(lights));
+		RCache.set_Geometry(g_combine);
+		RCache.Render(D3DPT_TRIANGLELIST, offset, 0, 4, 0, 2);
+
+		const ref_rt& history = group == 0 ? rt_ssfx_sss_ext : rt_ssfx_sss_ext2;
+		HW.pContext->CopyResource(history->pSurface, rt_ssfx_sss_tmp->pSurface);
+	}
+
+	u_setrt(rt_ssfx_sss_tmp, nullptr, nullptr, nullptr);
+	RCache.set_CullMode(CULL_NONE);
+	RCache.set_Stencil(FALSE);
+	RCache.set_Element(s_ssfx_sss_ext->E[2]);
+	RCache.set_Geometry(g_combine);
+	RCache.Render(D3DPT_TRIANGLELIST, offset, 0, 4, 0, 2);
+	m_sss_ext_active = true;
+}
 
 void CRenderTarget::phase_ssfx_fog_scattering()
 {

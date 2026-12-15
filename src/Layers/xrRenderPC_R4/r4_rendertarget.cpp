@@ -104,6 +104,8 @@ void CRenderTarget::invalidate_temporal_history()
 	HW.pContext->ClearRenderTargetView(rt_ssfx_motion_vectors->pRT, clear_color);
 	HW.pContext->ClearRenderTargetView(rt_ssfx_taa->pRT, clear_color);
 	HW.pContext->ClearRenderTargetView(rt_ssfx_accum->pRT, clear_color);
+	if (RImplementation.o.ssfx_sss)
+		clear_sss_ext();
 }
 
 bool CRenderTarget::pp_source_is_generic() const
@@ -694,6 +696,7 @@ CRenderTarget::CRenderTarget()
 			rt_ssfx_sss_ext.create(r2_RT_ssfx_sss_ext, w, h, D3DFMT_A8R8G8B8); // SSS EXT Acc
 			rt_ssfx_sss_ext2.create(r2_RT_ssfx_sss_ext2, w, h, D3DFMT_A8R8G8B8); // SSS EXT Acc
 			rt_ssfx_sss_tmp.create(r2_RT_ssfx_sss_tmp, w, h, D3DFMT_A8R8G8B8); // SSS EXT Acc
+			clear_sss_ext();
 		}
 
 		if (RImplementation.o.ssfx_bloom)

@@ -19,6 +19,8 @@ private:
 	u32 dwAccumulatorClearMark;
 	bool m_postprocessSourceGeneric;
 	bool m_temporal_history_valid;
+	bool m_sss_ext_active = false;
+	void clear_sss_ext();
 public:
 	enum eStencilOptimizeMode
 	{

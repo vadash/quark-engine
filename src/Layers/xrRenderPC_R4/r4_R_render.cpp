@@ -859,7 +859,7 @@ void CRender::Render()
 		if (RImplementation.o.ssfx_sss && !Device.m_SecondViewport.IsSVPFrame())
 		{
 			PIX_EVENT(SSFX_SSS);
-			static bool sss_rendered, sss_extended_rendered;
+			static bool sss_rendered;
 
 			// SSS Shadows
 			if (ps_ssfx_sss_quality.z > 0)
@@ -877,21 +877,7 @@ void CRender::Render()
 				}
 			}
 
-			if (ps_ssfx_sss_quality.w > 0)
-			{
-				// Extra lights
-				Target->phase_ssfx_sss_ext(Lights.package);
-				sss_extended_rendered = true;
-			}
-			else
-			{
-				if (sss_extended_rendered) // Clear buffer
-				{
-					sss_extended_rendered = false;
-					FLOAT ColorRGBA[4] = { 1,1,1,1 };
-					HW.pContext->ClearRenderTargetView(Target->rt_ssfx_sss_tmp->pRT, ColorRGBA);
-				}
-			}
+			Target->phase_ssfx_sss_ext(Lights.package);
 		}
 	}
 
