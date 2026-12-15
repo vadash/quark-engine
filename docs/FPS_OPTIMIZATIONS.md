@@ -1,6 +1,6 @@
 # Quark Engine FPS findings and implementation batches
 
-**Batches A and B are implemented.** Compare Batch B with `49755ab` on the same DLSS preset. Start with an empty area, a lit settlement and a route through changing rain. In-game performance and image quality still need measurement.
+**Batches A through C are implemented.** Compare Batch C with `ee2574b` on the same DLSS preset. Start with an NPC crowd, a windy forest and a lit settlement at night. In-game performance and image quality still need measurement.
 
 This plan targets `DX11-AVX | x64` with Anomaly, GAMMA and DLSS. The original review used `a11dbd05b114`. Source line numbers for open proposals refer to that revision. DLSS bypasses native TAA, so D1 is out of scope. Keep motion vectors, HUD masks and previous poses. Contact shadows run at internal resolution. Blur runs after DLSS at display-relative sizes.
 
@@ -10,10 +10,10 @@ This plan targets `DX11-AVX | x64` with Anomaly, GAMMA and DLSS. The original re
 | --- | --- | --- | --- |
 | A (implemented) | A1 forward query, A2 grass sorting, A3 grass predicates, A4 object lists | Less CPU work | Visibility and update order |
 | B (implemented) | B1 empty contact shadows, B2 fullscreen geometry, B3 rain, B4 light ordering | Fewer passes and buffer maps, less CPU work in rain | Shadow history and light selection |
-| C (next) | C1 bone palettes, C2 tree constants | Lower submission cost in crowds and forests | Cache invalidation |
-| D | Investigate D3 blur levels before D2 active contact shadow history | Lower GPU bandwidth and pixel cost | Mod shader inputs and temporal artifacts |
+| C (implemented) | C1 bone palettes, C2 tree constants, C3 point-light counters, C4 blur dependency review | Less CPU work in crowds and forests, evidence for later changes | Cache invalidation |
+| D (next) | Capture D3 blur inputs before D2 active contact shadow history | Lower GPU bandwidth and pixel cost | Mod shader inputs and temporal artifacts |
 | E | E1 portal visibility, E2 tree instancing, E3 grass instance buffers | Less traversal and fewer draw calls | Rendering correctness and material compatibility |
-| Profile first | C3 local light queries, P1 NPC visual memory, P2 scheduler statistics | Lower frame times in populated areas | Shadow coverage, Lua observations and scheduling |
+| Profile first | Shared point-light queries, P1 NPC visual memory, P2 scheduler statistics | Lower frame times in populated areas | Shadow coverage, Lua observations and scheduling |
 
 Treat each item as a separate experiment. Compare the same save, camera path, weather, graphics preset, resolution, upscaler and mod list. Record the revision and hardware. Keep changes that reduce frame time consistently without a visible regression or a worse p99. Recheck the bottleneck after each batch.
 
@@ -82,33 +82,34 @@ When filling free slots, lights whose range contains the camera come first. With
 
 ### C1. Cache packed bone matrices per pose revision
 
-`src/Layers/xrRender/SkeletonX.cpp:35`, `:61`, `:132`, `:211` in `upload_bone_palette` and `CSkeletonX::_Render`.
-
-Hardware-skinned submeshes transpose the first `RMS_bonecount` parent matrices into three vectors per bone before comparing the result with the constant buffer. Shaders that consume motion history can repeat that work for the previous pose. Existing upload suppression saves driver work after packing.
-
-**Change.** Reuse packed prefixes on the parent skeleton across compatible submeshes and passes. Track actual pose changes, including same-frame recalculation. Keep current and previous palettes separate. Preserve the once-per-frame history advance, missing-constant fast path and custom shader destinations. Bound extra storage to skeletons that benefit.
+Hardware-skinned parts of the same model reuse packed bone matrices across draws and passes. A part that needs more bones packs only the missing range. The current pose refreshes after recalculation, visibility changes, copied poses and IK shifts. Previous poses advance once per rendered frame, even when a shadow pass draws first. Shaders without a palette skip packing. Custom shader destinations keep their existing path.
 
 **Check.** Compare matrices packed per pose, CPU time, constant-buffer bytes and memory use. Test animated crowds, multiple submeshes, shadows drawn before opaque geometry, motion vectors on and off, and pose changes within a frame.
 
 ### C2. Bind shared tree animation constants once per compatible binding
 
-`src/Layers/xrRender/FTreeVisual.cpp:171` and `src/Layers/xrRender/R_Backend_tree.cpp:7`.
-
-`tvs.calculate()` already runs once per frame. Each tree still submits wind, wave, previous wind and wave, quantization constants and up to four bender data ranges. Equality checks can suppress GPU uploads while CPU dispatch and comparisons remain.
-
-**Change.** Reuse these values for a compatible frame and constant-table binding. Invalidate when another pass writes the same ranges or the binding changes. Keep transforms and the tree's `c_scale`, `c_bias` and sun coefficients per instance.
+Trees sharing a constant table reuse wind, wave, previous movement, quantization and interactive vegetation data within a frame. A table change or a grass pass writing shared values forces a refresh. Each tree keeps its own transforms, lighting and sun coefficients.
 
 **Check.** Compare tree CPU submission cost and constant updates in a forest. Inspect per-tree lighting, wind, previous-frame movement, interactive vegetation and shadows.
 
-### C3. Share candidate collection across point-light faces
+### C3. Measure point-light shadow queries
 
-`src/Layers/xrRenderPC_R4/r2_R_lights.cpp:149`, `:219`, `:405`, `:612`.
+Use `frame_stats deep` for a separate night capture. The point-light counters cover surviving faces, distinct lights per shadow submission, dynamic queries, candidates and candidates rejected by sector or portal tests. Each candidate counts once per face even when it passes several portal frustums. Compare faces and queries per light with traversal time, empty maps and static cache reuse. The same light can appear in separate submissions.
 
-A point light can export six shadow faces. Static casters already have a cache and workers gather faces. Each surviving face still traverses portals, queries dynamic spatials and searches its sector list for each candidate.
+**Decision.** Keep independent queries until captures show that several faces per light consistently repeat expensive work. A shared query would still need per-face portal tests and ordering. Check moving lights, sector boundaries, GI and volumetrics before changing visibility.
 
-**Change.** Profile surviving face counts first. For lights with several expensive faces, try one conservative dynamic query per parent light and classify candidates against each face. Retain independent portal frustums, per-face ordering and the existing static cache. Consider indexed sector lookup only for long sector lists. Local grass candidate generation at `src/Layers/xrRender/DetailManager.cpp:925` is relevant only with local grass shadows enabled. See the gate at `r2_R_lights.cpp:14`.
+### C4. Review post-DLSS blur dependencies
 
-**Check.** Compare `fsLightTraverse`, visible faces, empty maps, cache reuse and shadow draw counts. Inspect moving lights, sector boundaries, offscreen contributions, GI and volumetrics. A broad parent query may lose when only one face survives.
+The main viewport draws three independent horizontal and vertical pairs at half, quarter and eighth display dimensions. Each horizontal pass reads the scene directly. Fog scattering uses quarter and half targets as scratch before this chain. The second viewport skips the chain.
+
+| Later consumer | Blur levels bound by the renderer |
+| --- | --- |
+| SSFX bloom and depth of field | Half |
+| Alternate post-process bloom | Half, quarter and eighth |
+| Night vision generations 1–3 | Half, quarter and eighth |
+| Final combine with or without AA and distortion | Half, quarter and eighth |
+
+**Decision.** Keep all six draws. A binding alone cannot prove that a compiled shader samples the texture. Capture the active GAMMA shaders and check each level independently before removing a pair. See `blender_blur.cpp`, `blender_combine.cpp` and `r4_rendertarget_phase_combine.cpp` in `src/Layers/xrRenderPC_R4`.
 
 ## Batch D — Reduce GPU memory traffic
 
@@ -128,7 +129,7 @@ Each of the two light groups samples its old history and copies the new result o
 
 The main viewport runs six blur draws, horizontal and vertical at half, quarter and eighth display dimensions. SSFX bloom consumes half resolution. Combine, night vision, depth of field and mod shaders can consume other levels. Fog scattering also uses blur targets as scratch space.
 
-**Change.** Establish the deepest required level from active shader variants and their actual inputs. Stop at that level only when all later consumers are accounted for. Keep the full chain for unknown mod dependencies. Treat moving blur to internal rendering resolution as a separate quality experiment.
+**Change.** Use C4 and a GPU capture to identify which independent pairs every active consumer can omit. Keep the full chain for unknown mod dependencies. Treat moving blur to internal rendering resolution as a separate quality experiment.
 
 **Check.** Use a GPU capture to identify sampled levels with different bloom, fog, night vision and depth-of-field settings. Check the second viewport, custom shaders, display scaling and odd resolutions.
 
