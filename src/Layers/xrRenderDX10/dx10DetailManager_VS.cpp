@@ -450,7 +450,7 @@ void CDetailManager::hw_Render()
 	const bool main_pass = RImplementation.phase == RImplementation.PHASE_NORMAL && fade_distance > -1.f;
 	for (u32 band = main_pass ? 0 : all_bands; band < all_bands + (main_pass ? 0 : 1); ++band)
 	{
-		if (main_pass && band == all_bands - 1 && !m_grass_tiles.empty())
+		if (main_pass && band == all_bands - 1)
 		{
 			const bool capture = geometry_overdraw::capture;
 			geometry_overdraw::capture = false; // Occlusion boxes are queries, not level geometry.
@@ -935,10 +935,29 @@ void CDetailManager::query_grass_tiles()
 	constexpr float margin = 2.5f;
 	constexpr u32 box_vertices = 36;
 	constexpr u32 min_indices = 16384; // ~2 us of far grass vertex work: a smaller tile costs less drawn than predicated
-	const u32 count = _min(static_cast<u32>(m_grass_tiles.size()), 4096u); // 1.7 MB of the 4 MB dynamic buffer
+	// Rotate history even when this pass issues no queries.
+	const u32 pool = m_grass_tile_pool ^= 1;
+	xr_unordered_map<u32, GrassTileQuery>& issued = m_grass_tile_queries[pool];
+	issued.clear();
 	for (GrassTile& tile : m_grass_tiles)
 		tile.predicate = nullptr;
-	const u32 pool = m_grass_tile_pool ^= 1;
+
+	const Fvector& eye = Device.vCameraPosition;
+	const u32 candidates = _min(m_grass_tiles.size(), max_grass_tile_queries);
+	u32 count = 0;
+	for (u32 i = 0; i < candidates; ++i)
+	{
+		const GrassTile& tile = m_grass_tiles[i];
+		if (tile.indices < min_indices)
+			continue;
+		Fbox near_box = tile.box;
+		near_box.grow(margin + 2.f);
+		if (!near_box.contains(eye))
+			m_grass_query_tiles[count++] = static_cast<u16>(i);
+	}
+	if (!count)
+		return;
+
 	xr_vector<ID3D11Predicate*>& predicates = m_grass_tile_predicates[pool];
 	while (predicates.size() < count)
 	{
@@ -955,7 +974,7 @@ void CDetailManager::query_grass_tiles()
 	Fvector* vertices = static_cast<Fvector*>(RCache.Vertex.Lock(count * box_vertices, m_grass_tile_geom->vb_stride, base));
 	for (u32 i = 0; i < count; ++i)
 	{
-		Fbox box = m_grass_tiles[i].box;
+		Fbox box = m_grass_tiles[m_grass_query_tiles[i]].box;
 		box.grow(margin);
 		for (u32 v = 0; v < box_vertices; ++v)
 			box.getpoint(corners[v], *vertices++);
@@ -967,19 +986,10 @@ void CDetailManager::query_grass_tiles()
 	RCache.set_Stencil(FALSE);
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Geometry(m_grass_tile_geom);
-	const Fvector& eye = Device.vCameraPosition;
 	const xr_unordered_map<u32, GrassTileQuery>& last = m_grass_tile_queries[pool ^ 1];
-	xr_unordered_map<u32, GrassTileQuery>& issued = m_grass_tile_queries[pool];
-	issued.clear();
 	for (u32 i = 0; i < count; ++i)
 	{
-		GrassTile& tile = m_grass_tiles[i];
-		if (tile.indices < min_indices)
-			continue;
-		Fbox near_box = tile.box;
-		near_box.grow(margin + 2.f);
-		if (near_box.contains(eye))
-			continue;
+		GrassTile& tile = m_grass_tiles[m_grass_query_tiles[i]];
 		bool visible = false; // hidden or not known: predicated
 		const auto it = last.find(tile.key);
 		if (it != last.end())

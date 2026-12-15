@@ -361,6 +361,8 @@ public:
 	static constexpr u32 grass_tile_shift = 3; // 8 x 8 slots, 16 m: 8 m tiles split more batches than they cull more
 	u32 m_grass_tile_shift = 0; // this frame's; 0 = no tiles (no vertex shader path)
 	xr_vector<GrassTile> m_grass_tiles;
+	static constexpr u32 max_grass_tile_queries = 4096;
+	u16 m_grass_query_tiles[max_grass_tile_queries];
 	xr_unordered_map<u32, u32> m_grass_tile_map; // key -> m_grass_tiles
 	xr_vector<ID3D11Predicate*> m_grass_tile_predicates[2]; // pools of alternate passes, grow only
 	u32 m_grass_tile_pool = 0;
