@@ -528,6 +528,7 @@ void CKinematics::Bone_Calculate(CBoneData* bd, Fmatrix* parent)
 {
 	xrCriticalSectionGuard g(UCalc_Mutex2);
 	Bone_CalculateImpl(bd, parent);
+	pose_revision.fetch_add(1, std::memory_order_relaxed);
 }
 
 void CKinematics::Bone_CalculateImpl(CBoneData* bd, Fmatrix* parent)

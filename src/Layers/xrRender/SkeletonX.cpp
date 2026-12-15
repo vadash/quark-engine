@@ -27,11 +27,8 @@ shared_str s_wvp_prev_const;
 
 namespace
 {
-// Shader-model 3 compatible skinning layouts used by Anomaly expose at most
-// 256 float4 registers. The immediate renderer is single-threaded, so one
-// aligned scratch palette avoids per-mesh allocation while keeping exact data
-// comparison possible before a GPU upload.
-ALIGN(16) Fvector4 bone_palette_scratch[256];
+// Shader-model 3 compatible skinning layouts expose at most 256 float4 registers.
+constexpr u32 max_palette_rows = 256;
 
 ICF void store_bone_matrix(Fvector4* destination, const Fmatrix& matrix)
 {
@@ -56,7 +53,8 @@ ICF const Fmatrix& get_bone_matrix(const CBoneInstance& bone)
 }
 
 template <bool PreviousFrame>
-void upload_bone_palette(R_constant* constant, const CBoneInstance* bone_instances, u32 bone_count)
+void upload_bone_palette(R_constant* constant, const CBoneInstance* bone_instances, u32 bone_count,
+	PackedBonePalette& palette, u32 revision)
 {
 	if (!constant || !bone_instances || !bone_count)
 		return;
@@ -71,18 +69,23 @@ void upload_bone_palette(R_constant* constant, const CBoneInstance* bone_instanc
 	// for custom shaders that expose the constant in a different stage.
 	const u32 palette_vector_count = bone_count * 3;
 	if ((constant->destination & shader_destination_mask) == RC_dest_vertex &&
-		palette_vector_count <= _countof(bone_palette_scratch))
+		palette_vector_count <= max_palette_rows)
 	{
-		Fvector4* destination = bone_palette_scratch;
-		const CBoneInstance* bone = bone_instances;
-		const CBoneInstance* const end = bone_instances + bone_count;
-		for (; bone != end; ++bone, destination += 3)
-			store_bone_matrix(destination, get_bone_matrix<PreviousFrame>(*bone));
-
-		// Unlike writable direct access, SetData compares the complete palette with
-		// the CPU shadow. Multiple mesh parts of one skeleton therefore reuse the
-		// already uploaded palette instead of forcing another driver submission.
-		RCache.set_ConstantData(constant, 0, bone_palette_scratch, palette_size);
+		if (palette.revision != revision)
+		{
+			palette.revision = revision;
+			palette.packed = 0;
+		}
+		if (palette.packed < bone_count)
+		{
+			if (palette.rows.size() < palette_vector_count)
+				palette.rows.resize(palette_vector_count);
+			for (u32 id = palette.packed; id < bone_count; ++id)
+				store_bone_matrix(palette.rows.data() + id * 3, get_bone_matrix<PreviousFrame>(bone_instances[id]));
+			palette.packed = bone_count;
+		}
+		// Intervening draws can replace the destination even while this pose stays valid.
+		RCache.set_ConstantData(constant, 0, palette.rows.data(), palette_size);
 		return;
 	}
 
@@ -135,13 +138,12 @@ void CSkeletonX::_Render(ref_geom& hGeom, u32 vCount, u32 iOffset, u32 pCount)
 
 	if (RImplementation.o.ssfx_motionvectors)
 	{
-		if (Device.dwFrame > Parent->CurrentFrame)
+		if (Device.dwFrame != Parent->CurrentFrame)
 		{
-			// Save current frame
+			// New and pooled models have no previous draw to reproject.
+			const bool first_draw = Parent->CurrentFrame == u32(-1);
 			Parent->CurrentFrame = Device.dwFrame;
-
-			// Save prev m_W and save current m_W for the next frame
-			Parent->Matrix_Prev.set(Parent->Matrix_Temp);
+			Parent->Matrix_Prev.set(first_draw ? RCache.xforms.m_w : Parent->Matrix_Temp);
 			Parent->Matrix_Temp.set(RCache.xforms.m_w);
 
 			// Save bone matrix to use in the next frame
@@ -149,7 +151,7 @@ void CSkeletonX::_Render(ref_geom& hGeom, u32 vCount, u32 iOffset, u32 pCount)
 			for (u16 b = 0; b < bone_count; ++b)
 			{
 				CBoneInstance& Bone = Parent->bone_instances[b];
-				Bone.mRenderTransform_prev.set(Bone.mRenderTransform_temp);
+				Bone.mRenderTransform_prev.set(first_draw ? Bone.mRenderTransform : Bone.mRenderTransform_temp);
 				Bone.mRenderTransform_temp.set(Bone.mRenderTransform);
 			}
 		}
@@ -205,11 +207,13 @@ void CSkeletonX::_Render(ref_geom& hGeom, u32 vCount, u32 iOffset, u32 pCount)
 			// Transfer matrices ( current and previous )
 			R_constant* array = RCache.get_c(s_bones_array_const);
 			const u32 count = RMS_bonecount;
-			upload_bone_palette<false>(array, Parent->bone_instances, count);
+			upload_bone_palette<false>(array, Parent->bone_instances, count, Parent->current_palette,
+				Parent->pose_revision.load(std::memory_order_relaxed));
 			if (RImplementation.o.ssfx_motionvectors)
 			{
 				R_constant* array_prev = RCache.get_c(s_bones_array_prev_const);
-				upload_bone_palette<true>(array_prev, Parent->bone_instances, count);
+				upload_bone_palette<true>(array_prev, Parent->bone_instances, count, Parent->previous_palette,
+					Parent->CurrentFrame);
 			}
 
 			// render

@@ -90,6 +90,13 @@ DEFINE_VECTOR(intrusive_ptr<CSkeletonWallmark>, SkeletonWMVec, SkeletonWMVecIt);
 #	define _DBG_SINGLE_USE_MARKER
 #endif
 
+struct PackedBonePalette
+{
+	xr_vector<Fvector4> rows;
+	u32 revision = 0;
+	u32 packed = 0;
+};
+
 class CKinematics : public FHierrarhyVisual, public IKinematics
 {
 	typedef FHierrarhyVisual inherited;
@@ -126,7 +133,11 @@ public:
 protected:
 	SkeletonWMVec wallmarks;
 	u32 wm_frame;
-	u32 CurrentFrame;
+	u32 CurrentFrame = u32(-1);
+	// Workers publish pose changes. Only the immediate renderer touches packed rows.
+	std::atomic<u32> pose_revision{0};
+	PackedBonePalette current_palette;
+	PackedBonePalette previous_palette;
 	Fmatrix	Matrix_Prev;
 	Fmatrix Matrix_Temp;
 
@@ -278,7 +289,12 @@ public:
 
 	ICF Fmatrix& _BCL LL_GetTransform(u16 bone_id) { return LL_GetBoneVisible(bone_id) ? LL_GetBoneInstance(bone_id).mTransform : LL_GetBoneInstance(bone_id).mTransformHidden; }
 	ICF const Fmatrix& _BCL LL_GetTransform(u16 bone_id) const { return LL_GetBoneVisible(bone_id) ? LL_GetBoneInstance(bone_id).mTransform : LL_GetBoneInstance(bone_id).mTransformHidden; }
-	ICF Fmatrix& LL_GetTransform_R(u16 bone_id) { return LL_GetBoneInstance(bone_id).mRenderTransform; }
+	ICF Fmatrix& LL_GetTransform_R(u16 bone_id)
+	{
+		// IK adjusts the render matrix through this mutable reference after evaluation.
+		pose_revision.fetch_add(1, std::memory_order_relaxed);
+		return LL_GetBoneInstance(bone_id).mRenderTransform;
+	}
 	// rendering only
 	Fobb& LL_GetBox(u16 bone_id)
 	{
@@ -365,6 +381,7 @@ public:
 	{
 		u32 sz = sizeof(*this);
 		sz += bone_instances ? bone_instances->mem_usage() : 0;
+		sz += u32((current_palette.rows.capacity() + previous_palette.rows.capacity()) * sizeof(Fvector4));
 		if (!bInstance)
 		{
 			//			sz					+= pUserData?pUserData->mem_usage():0;

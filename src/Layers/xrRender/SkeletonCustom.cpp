@@ -499,6 +499,8 @@ void CKinematics::Spawn()
 {
 	inherited::Spawn();
 	UCalc_ExactRequestFrame.store(u32(-1), std::memory_order_relaxed);
+	CurrentFrame = u32(-1);
+	current_palette.packed = previous_palette.packed = 0;
 	// A pooled model is re-spawned with fresh bone instances; drop the callback hint.
 	UCalc_WorkerHintExpire = 0;
 	UCalc_WorkerHint = false;
@@ -573,6 +575,7 @@ void CKinematics::LL_SetBoneVisible(u16 bone_id, BOOL val, BOOL bRecursive)
 
 		bone_instances[bone_id].mRenderTransform.mul_43(bone_instances[bone_id].mTransform,
 			(*bones)[bone_id]->m2b_transform);
+		pose_revision.fetch_add(1, std::memory_order_relaxed);
 	}
 	else
 	{
@@ -612,6 +615,7 @@ void CKinematics::LL_SetBonesVisible(u64 mask)
 				(*bones)[bone_id]->m2b_transform);
 		}
 	}
+	pose_revision.fetch_add(1, std::memory_order_relaxed);
 	CalculateBones_Invalidate();
 	Visibility_Invalidate();
 }
@@ -658,6 +662,8 @@ bool CKinematics::CopyBonesFrom(IKinematics* _from)
 				copy_bone(id, src_id);
 		}
 	}
+
+	pose_revision.fetch_add(1, std::memory_order_relaxed);
 
 	// Bounds of the copied pose
 	vis.box = from->vis.box;
