@@ -2,9 +2,11 @@
 #include "../xrRenderPC_R4/upscaler.h"
 
 
-IC bool SortLights(light* i, light* j)
+IC bool SortLights(const light* i, const light* j)
 {
-	return (i->distance < j->distance&& i->sss_priority < j->sss_priority);
+	if (i->sss_priority != j->sss_priority)
+		return i->sss_priority < j->sss_priority;
+	return i->distance < j->distance;
 }
 
 void CRenderTarget::phase_blur()
